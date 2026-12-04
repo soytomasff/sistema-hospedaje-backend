@@ -31,6 +31,12 @@ public class MovimientoInventarioService {
     @Transactional
     public MovimientoInventario guardar(MovimientoInventario movimiento) {
 
+        // A POST appends an immutable movement; accepting an ID could overwrite history
+        // while applying the stock change for a second time.
+        if (movimiento.getId() != null) {
+            throw new IllegalArgumentException("Un movimiento nuevo no debe incluir ID");
+        }
+
         if (movimiento.getProducto() == null || movimiento.getProducto().getId() == null) {
             throw new IllegalArgumentException("Debe seleccionar un producto");
         }
@@ -46,11 +52,17 @@ public class MovimientoInventarioService {
         Producto producto = productoRepository.buscarParaActualizar(movimiento.getProducto().getId())
                 .orElseThrow(() -> new IllegalArgumentException("Producto no encontrado"));
 
-        String tipo = movimiento.getTipoMovimiento().trim().toUpperCase();
+        String tipo = movimiento.getTipoMovimiento().trim().toUpperCase(java.util.Locale.ROOT);
         if (producto.getStock() == null) producto.setStock(0);
+        if (producto.getStock() < 0) {
+            throw new IllegalArgumentException("El producto tiene stock negativo; requiere revisión antes de registrar movimientos");
+        }
 
         switch (tipo) {
             case "ENTRADA":
+                if (movimiento.getCantidad() > Integer.MAX_VALUE - producto.getStock()) {
+                    throw new IllegalArgumentException("La entrada supera el stock máximo permitido");
+                }
                 producto.setStock(producto.getStock() + movimiento.getCantidad());
                 break;
 

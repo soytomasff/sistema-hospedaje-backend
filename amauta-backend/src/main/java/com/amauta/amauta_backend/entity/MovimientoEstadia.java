@@ -23,4 +23,7 @@ public class MovimientoEstadia {
     private LocalDateTime momento;
     private String usuario;
     @Column(length = 1000) private String detalle;
+    private Long avisoRevision;
+    private LocalDateTime salidaProgramada;
+    private LocalDateTime salidaEjecutada;
 }

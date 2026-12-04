@@ -1,6 +1,7 @@
 package com.amauta.amauta_backend.service;
 
 import com.amauta.amauta_backend.entity.Habitacion;
+import com.amauta.amauta_backend.entity.Huesped;
 import com.amauta.amauta_backend.entity.Registro;
 import com.amauta.amauta_backend.repository.HabitacionRepository;
 import com.amauta.amauta_backend.repository.RegistroRepository;
@@ -31,19 +32,22 @@ public class RegistroService {
         this.checkout = checkout;
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
     public List<Registro> listar() {
-        checkout.revisarPendientes();
         return registros.findAll();
     }
 
     @Transactional
     public Registro guardar(Registro registro) {
+        return guardarConHuespedBloqueado(registro, bloquearHuespedDisponible(registro.getHuespedId()));
+    }
+
+    Registro guardarConHuespedBloqueado(Registro registro, Huesped huesped) {
         validarFechas(registro);
         if (registro.getId() != null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Una estadia nueva no debe incluir ID");
         checkout.prepararIngreso(registro);
         Habitacion habitacion = bloquearHabitacion(registro.getHabitacionId());
-        completarDatos(registro, habitacion);
+        completarDatos(registro, habitacion, huesped);
         aplicarPrecio(registro, registro.getPrecio(), registro.getObservacionPrecio(), habitacion);
         long otros = registros.contarActivos(habitacion.getId(), null);
         if (activo(registro)) {
@@ -72,6 +76,8 @@ public class RegistroService {
         if (nuevaId == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Debe seleccionar una habitacion");
         }
+        Huesped huesped = Objects.equals(registro.getHuespedId(), datos.getHuespedId())
+                ? buscarHuesped(datos.getHuespedId()) : bloquearHuespedDisponible(datos.getHuespedId());
         // Orden estable para que dos cambios de habitacion no bloqueen en orden inverso.
         TreeSet<Long> ids = new TreeSet<>();
         if (anteriorId != null) ids.add(anteriorId);
@@ -81,6 +87,9 @@ public class RegistroService {
             bloqueadas.put(habitacionId, bloquearHabitacion(habitacionId));
         }
         boolean mismaHabitacion = Objects.equals(anteriorId, nuevaId);
+        boolean cambiaIngreso = !Objects.equals(registro.getFechaIngreso(), datos.getFechaIngreso())
+                || !Objects.equals(registro.getHoraIngreso(), datos.getHoraIngreso());
+        boolean cambiaHuesped = !Objects.equals(registro.getHuespedId(), datos.getHuespedId());
         boolean estabaActivo = activo(registro);
         Habitacion nueva = bloqueadas.get(nuevaId);
         long otrosNueva = registros.contarActivos(nuevaId, id);
@@ -107,21 +116,22 @@ public class RegistroService {
         registro.setHoraIngreso(datos.getHoraIngreso());
         registro.setFechaSalida(datos.getFechaSalida());
         registro.setHoraSalida(datos.getHoraSalida());
-        registro.setSalidaPrevista(salidaPrevistaNueva);
-        completarDatos(registro, nueva);
-        if (registro.getSalidaPrevista() != null && registro.getSalidaPrevista().isBefore(registro.getFechaIngreso().atTime(registro.getHoraIngreso())))
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El ingreso no puede ser posterior a la salida prevista");
+        completarDatos(registro, nueva, huesped);
+        if (salidaPrevistaNueva != null)
+            checkout.cambiarProgramacion(registro, salidaPrevistaNueva, null, null, null, usuarioActual());
+        if (cambiaPrecio || cambiaIngreso || cambiaHuesped || !mismaHabitacion)
+            checkout.invalidarCobro(registro, usuarioActual());
         Registro actualizado = registros.save(registro);
 
         if (!mismaHabitacion && anteriorId != null) {
-            bloqueadas.get(anteriorId).setLimpiezaPendienteDesde(checkout.ahora());
-            guardarEstado(bloqueadas.get(anteriorId), otrosAnterior);
+            var anterior = bloqueadas.get(anteriorId);
+            boolean pendiente = "PENDIENTE DE LIMPIEZA".equals(anterior.getEstado());
+            anterior.setLimpiezaPendienteDesde(checkout.ahora());
+            guardarEstado(anterior, otrosAnterior);
+            checkout.avisoLimpieza(registro, anterior, pendiente);
         }
         guardarEstado(nueva, otrosNueva + (activo(registro) ? 1 : 0));
         checkout.movimiento(registro, "ESTADIA_EDITADA", usuarioActual(), "Habitacion: " + anteriorId + " -> " + nuevaId);
-        if (!Objects.equals(salidaPrevistaAnterior, salidaPrevistaNueva))
-            checkout.movimiento(registro, "SALIDA_REPROGRAMADA", usuarioActual(),
-                    salidaPrevistaAnterior + " -> " + salidaPrevistaNueva);
         return actualizado;
     }
 
@@ -166,12 +176,30 @@ public class RegistroService {
         }
     }
 
-    private void completarDatos(Registro registro, Habitacion habitacion) {
-        if (registro.getHuespedId() == null) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Selecciona un huesped");
-        }
-        var huesped = huespedes.findById(registro.getHuespedId()).orElseThrow(() ->
+    Huesped bloquearHuespedDisponible(Long id) {
+        if (id == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Selecciona un huesped");
+        Huesped huesped = huespedes.buscarParaActualizar(id).orElseThrow(() ->
                 new ResponseStatusException(HttpStatus.NOT_FOUND, "Huesped no encontrado"));
+        validarHuespedDisponible(id);
+        return huesped;
+    }
+
+    void validarSinSalidaEnFecha(Long id, java.time.LocalDate fecha) {
+        if (registros.existsByHuespedIdAndFechaSalidaAndHoraSalidaIsNotNull(id, fecha))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "El huésped ya completó su estadía de hoy.");
+    }
+
+    void validarHuespedDisponible(Long id) {
+        if (registros.huespedConEstadiaActiva(id))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "El huésped ya tiene una estadía activa.");
+    }
+
+    private Huesped buscarHuesped(Long id) {
+        return huespedes.findById(id).orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.NOT_FOUND, "Huesped no encontrado"));
+    }
+
+    private void completarDatos(Registro registro, Habitacion habitacion, Huesped huesped) {
         registro.setNombreHuesped(huesped.getNombre() + " " + huesped.getApellido());
         registro.setDni(huesped.getDni());
         registro.setProcedencia(huesped.getProcedencia());

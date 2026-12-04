@@ -20,7 +20,7 @@ import java.util.Objects;
 import java.util.Set;
 
 @RestController
-@RequestMapping("/reservas")
+@RequestMapping({"/api/reservas", "/reservas"})
 public class ReservaController {
     private final ReservaRepository reservas;
     private final HabitacionRepository habitaciones;

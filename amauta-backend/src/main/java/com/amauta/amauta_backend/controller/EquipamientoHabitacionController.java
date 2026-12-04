@@ -34,6 +34,7 @@ public class EquipamientoHabitacionController {
                 COALESCE(SUM(CASE WHEN i.nombre = 'Sabana' THEN hi.cantidad ELSE 0 END), 0) AS sabana,
                 COALESCE(SUM(CASE WHEN i.nombre = 'Toalla' THEN hi.cantidad ELSE 0 END), 0) AS toalla,
 
+                hs.terma,
                 CASE WHEN hs.cable THEN 'SI' ELSE 'NO' END AS cable,
                 CASE WHEN hs.wifi THEN 'SI' ELSE 'NO' END AS wifi,
                 CASE WHEN hs.ducha_caliente THEN 'SI' ELSE 'NO' END AS ducha_caliente,
@@ -51,6 +52,7 @@ public class EquipamientoHabitacionController {
                 h.id,
                 h.numero,
                 h.tipo,
+                hs.terma,
                 hs.cable,
                 hs.wifi,
                 hs.ducha_caliente,
@@ -83,7 +85,14 @@ public class EquipamientoHabitacionController {
         guardarItem(habitacionId, "Control remoto", numero(body.get("controlRemoto")));
         guardarItem(habitacionId, "Frazada", numero(body.get("frazada")));
         guardarItem(habitacionId, "Sabana", numero(body.get("sabana")));
-        guardarItem(habitacionId, "Toalla", numero(body.get("toalla")));
+        // Los clientes anteriores todavía administran sus cantidades de toallas.
+        if (body.containsKey("toalla")) {
+            guardarItem(habitacionId, "Toalla", numero(body.get("toalla")));
+        }
+
+        Object terma = body.get("terma");
+        com.amauta.amauta_backend.service.Validaciones.exigir(
+                terma == null || terma instanceof Boolean, "Terma debe ser verdadero, falso o nulo");
 
         Boolean cable = booleano(body.get("cable"));
         Boolean wifi = booleano(body.get("wifi"));
@@ -99,8 +108,8 @@ public class EquipamientoHabitacionController {
 
         String sqlServicio = """
             INSERT INTO habitacion_servicio
-            (habitacion_id, cable, wifi, ducha_caliente, bano_privado, tipo_bano, tv_smart, ventilador, aire_acondicionado, observacion)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (habitacion_id, cable, wifi, ducha_caliente, bano_privado, tipo_bano, tv_smart, ventilador, aire_acondicionado, observacion, terma)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (habitacion_id)
             DO UPDATE SET
                 cable = EXCLUDED.cable,
@@ -111,7 +120,8 @@ public class EquipamientoHabitacionController {
                 tv_smart = EXCLUDED.tv_smart,
                 ventilador = EXCLUDED.ventilador,
                 aire_acondicionado = EXCLUDED.aire_acondicionado,
-                observacion = EXCLUDED.observacion
+                observacion = EXCLUDED.observacion,
+                terma = CASE WHEN ? THEN EXCLUDED.terma ELSE habitacion_servicio.terma END
         """;
 
         jdbcTemplate.update(
@@ -125,7 +135,9 @@ public class EquipamientoHabitacionController {
                 tvSmart,
                 ventilador,
                 aireAcondicionado,
-                observacion
+                observacion,
+                terma,
+                body.containsKey("terma")
         );
 
         return Map.of("mensaje", "Equipamiento guardado correctamente");

@@ -17,7 +17,9 @@ public class InitialUserConfig {
             if (!password.isBlank() && usuarios.count() == 0) {
                 if (password.length() < 12) throw new IllegalArgumentException("La clave inicial necesita al menos 12 caracteres");
                 Usuario usuario = new Usuario();
-                usuario.setUsername(username); usuario.setPassword(encoder.encode(password)); usuario.setRol("ADMIN");
+                usuario.setUsername(username);
+                usuario.setPassword(encoder.encode(password));
+                usuario.setRol("ADMINISTRADOR");
                 usuarios.save(usuario);
             }
         };

@@ -1,6 +1,9 @@
 package com.amauta.amauta_backend.service;
 
 import com.amauta.amauta_backend.controller.RecepcionController.Entrada;
+import com.amauta.amauta_backend.controller.RecepcionController.Pendientes;
+import com.amauta.amauta_backend.repository.HuespedRepository;
+import com.amauta.amauta_backend.repository.ReservaRepository;
 import com.amauta.amauta_backend.entity.Huesped;
 import com.amauta.amauta_backend.entity.Registro;
 import com.amauta.amauta_backend.entity.Reserva;
@@ -21,13 +24,33 @@ public class RecepcionService {
     private final RegistroService registros;
     private final CheckoutService checkout;
     private final ConfiguracionEstadiaService configuracion;
+    private final ReservaRepository reservas;
+    private final HuespedRepository huespedes;
 
     public RecepcionService(EntityManager entidades, RegistroService registros,
-                            CheckoutService checkout, ConfiguracionEstadiaService configuracion) {
+                            CheckoutService checkout, ConfiguracionEstadiaService configuracion,
+                            ReservaRepository reservas, HuespedRepository huespedes) {
         this.entidades = entidades;
         this.registros = registros;
         this.checkout = checkout;
         this.configuracion = configuracion;
+        this.reservas = reservas;
+        this.huespedes = huespedes;
+    }
+
+    @Transactional(readOnly = true)
+    public Pendientes pendientes() {
+        var fecha = checkout.ahora().toLocalDate();
+        return new Pendientes(fecha, huespedes.altasDisponibles(fecha), reservas.ingresosDisponibles(fecha));
+    }
+
+    @Transactional(readOnly = true)
+    public Huesped buscarHuespedDisponible(String dni) {
+        Huesped huesped = huespedes.findByDni(dni).orElseThrow(() ->
+                error(HttpStatus.NOT_FOUND, "Huesped no encontrado"));
+        registros.validarHuespedDisponible(huesped.getId());
+        registros.validarSinSalidaEnFecha(huesped.getId(), checkout.ahora().toLocalDate());
+        return huesped;
     }
 
     @Transactional
@@ -36,11 +59,12 @@ public class RecepcionService {
                 || entrada.fechaIngreso() == null || entrada.horaIngreso() == null)
             throw error(HttpStatus.BAD_REQUEST, "Selecciona huesped, habitacion, fecha y hora de ingreso");
         LocalDateTime ingreso = entrada.fechaIngreso().atTime(entrada.horaIngreso());
-        if (ingreso.isAfter(checkout.ahora()))
+        LocalDateTime ahora = checkout.ahora();
+        if (ingreso.isAfter(ahora))
             throw error(HttpStatus.BAD_REQUEST, "El ingreso no puede ser futuro");
 
-        Huesped huesped = entidades.find(Huesped.class, entrada.huespedId(), LockModeType.PESSIMISTIC_WRITE);
-        if (huesped == null) throw error(HttpStatus.NOT_FOUND, "Huesped no encontrado");
+        Huesped huesped = registros.bloquearHuespedDisponible(entrada.huespedId());
+        registros.validarSinSalidaEnFecha(huesped.getId(), ahora.toLocalDate());
         Reserva reserva = null;
         if (entrada.reservaId() != null) {
             reserva = entidades.find(Reserva.class, entrada.reservaId(), LockModeType.PESSIMISTIC_WRITE);
@@ -60,7 +84,7 @@ public class RecepcionService {
         } else {
             Long pendientes = entidades.createQuery("""
                     select count(r) from Reserva r where r.huesped.id = :huesped
-                    and upper(coalesce(r.estado, '')) in ('RESERVADO', 'CONFIRMADO')
+                    and upper(trim(coalesce(r.estado, ''))) in ('RESERVADO', 'CONFIRMADO')
                     and r.fechaIngreso <= :fecha and r.fechaSalida > :fecha
                     """, Long.class).setParameter("huesped", entrada.huespedId())
                     .setParameter("fecha", entrada.fechaIngreso()).getSingleResult();
@@ -68,22 +92,36 @@ public class RecepcionService {
                 throw error(HttpStatus.CONFLICT, "Selecciona la reserva vigente de este huesped");
         }
 
-        Long activos = entidades.createQuery("""
-                select count(r) from Registro r where r.huespedId = :huesped
-                and (r.fechaSalida is null or r.horaSalida is null)
-                """, Long.class).setParameter("huesped", entrada.huespedId()).getSingleResult();
-        if (activos > 0) throw error(HttpStatus.CONFLICT, "El huesped ya tiene una estadia activa");
+        // Use the same room lock and overlap rule as reservation creation. This
+        // prevents a direct check-in from taking a room reserved by someone else.
+        var habitacion = entidades.find(com.amauta.amauta_backend.entity.Habitacion.class,
+                entrada.habitacionId(), LockModeType.PESSIMISTIC_WRITE);
+        if (habitacion == null) throw error(HttpStatus.NOT_FOUND, "Habitacion no encontrada");
+        var salida = entrada.salidaPrevista() != null ? entrada.salidaPrevista().toLocalDate()
+                : reserva != null ? reserva.getFechaSalida() : entrada.fechaIngreso().plusDays(1);
+        if (!salida.isAfter(entrada.fechaIngreso())) salida = entrada.fechaIngreso().plusDays(1);
+        if (reservas.contarCruces(entrada.habitacionId(), entrada.fechaIngreso(), salida,
+                reserva == null ? -1L : reserva.getId()) > 0)
+            throw error(HttpStatus.CONFLICT, "La habitacion tiene otra reserva en las fechas de la estancia");
 
         Registro registro = new Registro();
         registro.setHuespedId(entrada.huespedId());
         registro.setHabitacionId(entrada.habitacionId());
         registro.setFechaIngreso(entrada.fechaIngreso());
         registro.setHoraIngreso(entrada.horaIngreso());
+        registro.setSalidaAutomatica(entrada.salidaAutomatica());
+        registro.setAvisoSalidaMinutos(entrada.avisoSalidaMinutos());
         if (entrada.salidaPrevista() != null)
             registro.setSalidaPrevista(entrada.salidaPrevista());
         else if (reserva != null)
             registro.setSalidaPrevista(reserva.getFechaSalida().atTime(configuracion.horaSalida()));
-        Registro guardado = registros.guardar(registro);
+        // Price changes use the same guest lock, reservation validation and duplicate
+        // protection as every other check-in, rather than a separate Registro POST.
+        if (reserva != null && entrada.precio() != null)
+            throw error(HttpStatus.BAD_REQUEST, "Los ingresos desde reserva utilizan la tarifa base de la habitacion");
+        registro.setPrecio(entrada.precio());
+        registro.setObservacionPrecio(entrada.observacionPrecio());
+        Registro guardado = registros.guardarConHuespedBloqueado(registro, huesped);
         if (reserva != null) reserva.setEstado("INGRESADO");
         entidades.flush();
         return guardado;

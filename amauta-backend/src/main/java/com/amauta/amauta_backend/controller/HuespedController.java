@@ -2,6 +2,7 @@ package com.amauta.amauta_backend.controller;
 
 import com.amauta.amauta_backend.entity.Huesped;
 import com.amauta.amauta_backend.repository.HuespedRepository;
+import com.amauta.amauta_backend.service.CheckoutService;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -12,8 +13,11 @@ public class HuespedController {
 
     private final HuespedRepository huespedRepository;
 
-    public HuespedController(HuespedRepository huespedRepository) {
+    private final CheckoutService reloj;
+
+    public HuespedController(HuespedRepository huespedRepository, CheckoutService reloj) {
         this.huespedRepository = huespedRepository;
+        this.reloj = reloj;
     }
 
     @GetMapping
@@ -25,6 +29,7 @@ public class HuespedController {
     public Huesped guardar(@RequestBody Huesped huesped) {
         validar(huesped);
         huesped.setId(null);
+        huesped.setFechaAlta(reloj.ahora().toLocalDate());
         return huespedRepository.save(huesped);
     }
 

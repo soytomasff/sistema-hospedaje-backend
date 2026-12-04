@@ -4,6 +4,7 @@ import jakarta.persistence.*;
 import lombok.*;
 
 @Entity
+@org.hibernate.annotations.DynamicUpdate
 @Table(name = "usuario")
 @Getter
 @Setter
@@ -20,4 +21,7 @@ public class Usuario {
     private String password;
 
     private String rol;
+
+    @Column(name = "nombre_completo", length = 160)
+    private String nombreCompleto;
 }

@@ -260,30 +260,18 @@ public class CajaDiariaController {
                 FROM vista_caja_diaria
                 WHERE fecha = ?
 
-                ON CONFLICT (fecha)
-                DO UPDATE SET
-                    total_hospedaje = EXCLUDED.total_hospedaje,
-                    total_vitrina = EXCLUDED.total_vitrina,
-                    total_ingresos = EXCLUDED.total_ingresos,
-                    total_egresos = EXCLUDED.total_egresos,
-                    total_final = EXCLUDED.total_final,
-                    efectivo = EXCLUDED.efectivo,
-                    yape = EXCLUDED.yape,
-                    plin = EXCLUDED.plin,
-                    tarjeta = EXCLUDED.tarjeta,
-                    transferencia = EXCLUDED.transferencia,
-                    cerrado = TRUE,
-                    fecha_cierre = CURRENT_TIMESTAMP,
-                    usuario = EXCLUDED.usuario,
-                    observacion = EXCLUDED.observacion
+                ON CONFLICT (fecha) DO NOTHING
                 """;
 
-        jdbcTemplate.update(
+        int insertados = jdbcTemplate.update(
                 sql,
                 Date.valueOf(fecha),
                 usuario,
                 Date.valueOf(fecha)
         );
+        if (insertados == 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "La caja ya está cerrada para esta fecha");
+        }
 
         Map<String, Object> respuesta = new LinkedHashMap<>();
         respuesta.put("mensaje", "Caja cerrada correctamente");

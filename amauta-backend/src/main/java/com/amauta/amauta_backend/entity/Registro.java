@@ -41,6 +41,25 @@ public class Registro {
     @Column(name = "salida_prevista")
     private LocalDateTime salidaPrevista;
 
+    @Column(nullable = false)
+    private Boolean salidaAutomatica = false;
+    @Column(nullable = false)
+    private Integer avisoSalidaMinutos = 60;
+    @Column(nullable = false)
+    private Long programacionRevision = 0L;
+
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private String cobroSalidaVerificadoPor;
+
+    public Boolean getSalidaAutomatica() { return Boolean.TRUE.equals(salidaAutomatica); }
+    public void setSalidaAutomatica(Boolean value) { salidaAutomatica = value; }
+    public Integer getAvisoSalidaMinutos() { return avisoSalidaMinutos == null ? 60 : avisoSalidaMinutos; }
+    public void setAvisoSalidaMinutos(Integer value) { avisoSalidaMinutos = value; }
+    public Long getProgramacionRevision() { return programacionRevision == null ? 0L : programacionRevision; }
+    public void setProgramacionRevision(Long value) { programacionRevision = value; }
+    public String getCobroSalidaVerificadoPor() { return cobroSalidaVerificadoPor; }
+    public void setCobroSalidaVerificadoPor(String value) { cobroSalidaVerificadoPor = value; }
+
     @Column(name = "aviso_salida_emitido")
     @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
     private Boolean avisoSalidaEmitido;

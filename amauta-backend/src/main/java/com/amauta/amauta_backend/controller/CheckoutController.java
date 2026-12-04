@@ -14,15 +14,18 @@ import java.util.*;
 @PreAuthorize("@permisosEstadia.recepcion() || @permisosEstadia.limpieza()")
 public class CheckoutController {
     public record Horario(LocalTime horaSalida) {}
-    public record Programacion(LocalDateTime salidaPrevista) {}
+    public record Programacion(LocalDateTime salidaPrevista, Boolean salidaAutomatica, Integer avisoSalidaMinutos,
+                               Boolean cobroVerificado, Long programacionRevision) {}
     public record Salida(LocalDateTime salidaReal) {}
     private final CheckoutService checkout;
     private final ConfiguracionEstadiaService configuracion;
     private final HabitacionService habitaciones;
     private final MovimientoEstadiaRepository movimientos;
+    private final BandejaSalidasService bandeja;
     public CheckoutController(CheckoutService checkout, ConfiguracionEstadiaService configuracion,
-            HabitacionService habitaciones, MovimientoEstadiaRepository movimientos) {
+            HabitacionService habitaciones, MovimientoEstadiaRepository movimientos, BandejaSalidasService bandeja) {
         this.checkout = checkout; this.configuracion = configuracion; this.habitaciones = habitaciones; this.movimientos = movimientos;
+        this.bandeja = bandeja;
     }
     @GetMapping("/configuracion")
     @PreAuthorize("@permisosEstadia.recepcion()")
@@ -37,7 +40,8 @@ public class CheckoutController {
     @PutMapping("/estadias/{id}/salida-prevista")
     @PreAuthorize("@permisosEstadia.recepcion()")
     public Registro programar(@PathVariable Long id, @RequestBody Programacion datos, Principal usuario) {
-        return checkout.programar(id, datos.salidaPrevista(), usuario.getName());
+        return checkout.programar(id, datos.salidaPrevista(), datos.salidaAutomatica(), datos.avisoSalidaMinutos(),
+                datos.cobroVerificado(), datos.programacionRevision(), usuario.getName());
     }
     @PostMapping("/estadias/{id}/confirmar")
     @PreAuthorize("@permisosEstadia.recepcion()")
@@ -50,6 +54,17 @@ public class CheckoutController {
     @GetMapping("/notificaciones")
     @PreAuthorize("@permisosEstadia.recepcion()")
     public List<Map<String, Object>> notificaciones() { return checkout.notificaciones(); }
+    @GetMapping("/avisos")
+    @PreAuthorize("@permisosEstadia.recepcion()")
+    public org.springframework.http.ResponseEntity<BandejaSalidasService.Bandeja> avisos(
+            @RequestParam(required = false) Long antes, Principal usuario) {
+        return org.springframework.http.ResponseEntity.ok()
+                .cacheControl(org.springframework.http.CacheControl.noStore()).body(bandeja.listar(usuario.getName(), antes));
+    }
+    @PutMapping("/avisos/{id}/leido")
+    @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+    @PreAuthorize("@permisosEstadia.recepcion()")
+    public void leer(@PathVariable Long id, Principal usuario) { bandeja.leer(usuario.getName(), id); }
     @GetMapping("/estadias/{id}/movimientos")
     @PreAuthorize("@permisosEstadia.recepcion()")
     public List<MovimientoEstadia> historial(@PathVariable Long id) { return movimientos.findByRegistroIdOrderByIdAsc(id); }
@@ -58,7 +73,6 @@ public class CheckoutController {
     @GetMapping("/resumen")
     @PreAuthorize("@permisosEstadia.recepcion()")
     public Map<String, Long> resumen() {
-        checkout.revisarPendientes();
         Map<String, Long> total = new LinkedHashMap<>();
         for (String estado : List.of("LIBRE", "OCUPADA", "SALIDA PENDIENTE", "PENDIENTE DE LIMPIEZA", "MANTENIMIENTO")) total.put(estado, 0L);
         var lista = habitaciones.listar();

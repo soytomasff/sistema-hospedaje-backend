@@ -34,6 +34,7 @@ class RegistroCompartidoServiceTest {
         Huesped huesped = new Huesped();
         huesped.setNombre("Ana"); huesped.setApellido("Prueba"); huesped.setDni("12345678");
         when(huespedes.findById(1L)).thenReturn(Optional.of(huesped));
+        when(huespedes.buscarParaActualizar(1L)).thenReturn(Optional.of(huesped));
         CheckoutService checkout = mock(CheckoutService.class);
         when(checkout.ahora()).thenReturn(java.time.LocalDateTime.of(2026, 9, 15, 12, 0));
         service = new RegistroService(registros, habitaciones, huespedes, checkout);

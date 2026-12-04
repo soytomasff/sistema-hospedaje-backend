@@ -1,4 +1,6 @@
 package com.amauta.amauta_backend.config;
+import com.amauta.amauta_backend.push.RegistroPush;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.*;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
@@ -22,14 +24,17 @@ public class SecurityConfig {
     @Bean BCryptPasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(); }
     @Bean SecurityContextRepository securityContextRepository() { return new HttpSessionSecurityContextRepository(); }
     @Bean SecurityFilterChain securityFilterChain(HttpSecurity http, SecurityContextRepository repository,
-            PermisosEstadia permisos) throws Exception {
+            PermisosEstadia permisos, ObjectProvider<RegistroPush> registroPush) throws Exception {
         http.cors(cors -> {})
+            .requestCache(cache -> cache.disable()) // API clients handle navigation; do not create anonymous saved-request sessions.
             .csrf(csrf -> csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
                 .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()))
             .securityContext(context -> context.securityContextRepository(repository))
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/api/usuarios/login", "/api/usuarios/csrf", "/error").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/usuarios/me").authenticated()
+                .requestMatchers(HttpMethod.PUT, "/api/usuarios/me/contrasena")
+                    .access(roles(permisos, "ADMINISTRADOR", "RECEPCIONISTA"))
                 .requestMatchers("/api/usuarios/**").access(roles(permisos, "ADMINISTRADOR"))
                 .requestMatchers(HttpMethod.GET, "/api/habitaciones", "/api/habitaciones/**")
                     .access(roles(permisos, "ADMINISTRADOR", "RECEPCIONISTA"))
@@ -40,7 +45,8 @@ public class SecurityConfig {
                 .requestMatchers(HttpMethod.PUT, "/api/check-out/configuracion")
                     .access(roles(permisos, "ADMINISTRADOR"))
                 .requestMatchers("/api/check-out/**", "/api/recepcion/**", "/api/registros/**",
-                        "/reservas", "/reservas/**", "/api/huespedes", "/api/huespedes/**")
+                        "/api/reservas", "/api/reservas/**", "/reservas", "/reservas/**",
+                        "/api/huespedes", "/api/huespedes/**")
                     .access(roles(permisos, "ADMINISTRADOR", "RECEPCIONISTA"))
                 .requestMatchers("/api/ventas-productos", "/api/ventas-productos/**",
                         "/api/boletas", "/api/boletas/**", "/api/caja-diaria", "/api/caja-diaria/**",
@@ -62,6 +68,10 @@ public class SecurityConfig {
                     res.getWriter().write("{\"message\":\"" + message + "\"}");
                 }))
             .logout(logout -> logout.logoutUrl("/api/usuarios/logout")
+                .addLogoutHandler((request, response, authentication) -> {
+                    var session = request.getSession(false);
+                    if (session != null) registroPush.ifAvailable(registro -> registro.cerrarSesion(session.getId()));
+                })
                 .invalidateHttpSession(true).deleteCookies("JSESSIONID", "XSRF-TOKEN")
                 .logoutSuccessHandler((req, res, auth) -> res.setStatus(204)));
         return http.build();

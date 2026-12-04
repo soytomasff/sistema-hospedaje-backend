@@ -50,13 +50,16 @@ class CheckoutFlowTest {
     @Autowired ConfiguracionEstadiaRepository configRepo;
     @Autowired ConfiguracionEstadiaService config;
     @Autowired UsuarioRepository usuarios;
+    @Autowired LecturaAvisoSalidaRepository lecturas;
+    @Autowired BoletaHospedajeRepository boletas;
+    @Autowired BandejaSalidasService bandeja;
     @LocalServerPort int port;
     final JsonMapper json = JsonMapper.builder().build();
     Habitacion habitacion;
     Huesped huesped;
 
     @BeforeEach void preparar() {
-        movimientos.deleteAll(); reservas.deleteAll(); registros.deleteAll(); habitaciones.deleteAll(); huespedes.deleteAll(); configRepo.deleteAll(); usuarios.deleteAll();
+        lecturas.deleteAll(); movimientos.deleteAll(); reservas.deleteAll(); registros.deleteAll(); habitaciones.deleteAll(); huespedes.deleteAll(); configRepo.deleteAll(); usuarios.deleteAll();
         clock.at("2026-09-15T09:00:00"); rol("ADMINISTRADOR");
         huesped = new Huesped(); huesped.setNombre("Ana"); huesped.setApellido("Prueba"); huesped.setDni("12345678");
         huesped = huespedes.save(huesped);
@@ -69,8 +72,10 @@ class CheckoutFlowTest {
         SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken("prueba", null,
             List.of(new SimpleGrantedAuthority("ROLE_" + role))));
     }
-    Registro ingreso() {
-        Registro r = new Registro(); r.setHuespedId(huesped.getId()); r.setHabitacionId(habitacion.getId());
+    Registro ingreso() { return ingreso(huesped); }
+
+    Registro ingreso(Huesped titular) {
+        Registro r = new Registro(); r.setHuespedId(titular.getId()); r.setHabitacionId(habitacion.getId());
         r.setFechaIngreso(LocalDate.of(2026, 9, 14)); r.setHoraIngreso(LocalTime.NOON);
         return estadias.guardar(r);
     }
@@ -168,11 +173,115 @@ class CheckoutFlowTest {
     @Test void administradorAutorizaSalidaTempranaYTardiaYConservaAvisoUnico() {
         Registro r = ingreso();
         checkout.programar(r.getId(), LocalDateTime.parse("2026-09-15T09:30:00"), "admin");
-        clock.at("2026-09-15T09:30:00"); assertEquals(1, checkout.notificaciones().size());
+        clock.at("2026-09-15T09:30:00"); checkout.revisarPendientes();
+        assertEquals(1, checkout.notificaciones().size());
         checkout.programar(r.getId(), LocalDateTime.parse("2026-09-15T14:00:00"), "admin");
         assertEquals(0, checkout.notificaciones().size());
-        clock.at("2026-09-15T14:00:00"); assertEquals(1, checkout.notificaciones().size());
+        clock.at("2026-09-15T14:00:00"); checkout.revisarPendientes();
+        assertEquals(1, checkout.notificaciones().size());
         assertEquals(1, movimientos.findByRegistroIdOrderByIdAsc(r.getId()).stream().filter(m -> m.getTipo().equals("SALIDA_PENDIENTE")).count());
+    }
+
+    @Test void avisosEscalonadosYPersistentesConLecturaPorUsuario() {
+        Registro r = ingreso();
+        var id = r.getId();
+        usuarios.save(new Usuario(null, "recepcion", "test-only", "RECEPCIONISTA", ""));
+        usuarios.save(new Usuario(null, "administracion", "test-only", "ADMINISTRADOR", ""));
+        for (String hora : List.of("10:00:00", "10:30:30", "10:55:00", "11:00:15", "11:01:15")) {
+            clock.at("2026-09-15T" + hora);
+            checkout.revisarPendientes();
+            checkout.revisarPendientes();
+        }
+        var resultado = bandeja.listar("recepcion", null);
+        assertEquals(5, resultado.pendientes());
+        assertEquals(List.of("SALIDA_MANUAL_VENCIDA", "SALIDA_HORA_ALCANZADA", "SALIDA_EN_5_MINUTOS",
+                "SALIDA_EN_30_MINUTOS", "SALIDA_PROXIMA"), resultado.avisos().stream().map(MovimientoEstadiaRepository.Aviso::getTipo).toList());
+        long aviso = resultado.avisos().getFirst().getId();
+        bandeja.leer("recepcion", aviso);
+        bandeja.leer("recepcion", aviso);
+        assertEquals(4, bandeja.listar("recepcion", null).pendientes());
+        assertEquals(5, bandeja.listar("administracion", null).pendientes());
+        assertTrue(CheckoutService.activo(registros.findById(id).orElseThrow()));
+    }
+
+    @Test void automaticaBloqueaCobroYFinalizaUnaVezConHoraRealYProgramada() throws Exception {
+        Registro r = ingreso();
+        var prevista = r.getSalidaPrevista();
+        r = checkout.programar(r.getId(), prevista, true, 45, null, 0L, "recepcion");
+        long id = r.getId();
+        clock.at("2026-09-15T11:00:12");
+        checkout.revisarPendientes();
+        checkout.revisarPendientes();
+        assertTrue(CheckoutService.activo(registros.findById(id).orElseThrow()));
+        assertEquals("OCUPADO", estado());
+        assertEquals(1, contarMovimiento(id, "SALIDA_AUTOMATICA_BLOQUEADA"));
+        assertFalse(boletas.existsByRegistroId(id));
+        checkout.programar(id, prevista, true, null, true, r.getProgramacionRevision(), "recepcion");
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var una = workers.submit(checkout::revisarPendientes);
+            var otra = workers.submit(checkout::revisarPendientes);
+            una.get(); otra.get();
+        }
+        assertEquals(1, contarMovimiento(id, "SALIDA_AUTOMATICA_REALIZADA"));
+        var salida = movimientos.findByRegistroIdOrderByIdAsc(id).stream()
+                .filter(m -> m.getTipo().equals("SALIDA_AUTOMATICA_REALIZADA")).findFirst().orElseThrow();
+        assertEquals(prevista, salida.getSalidaProgramada());
+        assertEquals(clock.instant(), salida.getSalidaEjecutada().atZone(clock.getZone()).toInstant());
+        assertEquals("SISTEMA", salida.getUsuario());
+        assertEquals(LocalTime.of(11, 0, 12), registros.findById(id).orElseThrow().getHoraSalida());
+        assertEquals("PENDIENTE DE LIMPIEZA", estado());
+        assertFalse(boletas.existsByRegistroId(id));
+    }
+
+    @Test void ampliacionAnulaVerificacionYCancelaModoSinCerrarEstadia() {
+        Registro r = ingreso();
+        long id = r.getId();
+        r = checkout.programar(id, r.getSalidaPrevista(), true, 90, true, 0L, "recepcion");
+        var anterior = r.getSalidaPrevista();
+        var revision = r.getProgramacionRevision();
+        r = checkout.programar(id, anterior.plusDays(1), null, null, null, revision, "recepcion");
+        assertNull(r.getCobroSalidaVerificadoPor());
+        assertThrows(ResponseStatusException.class, () ->
+                checkout.programar(id, anterior, null, null, null, revision, "sesion-desactualizada"));
+        clock.at("2026-09-15T11:05:00");
+        checkout.revisarPendientes();
+        assertTrue(CheckoutService.activo(registros.findById(id).orElseThrow()));
+        checkout.programar(id, null, false, null, null, r.getProgramacionRevision(), "recepcion");
+        clock.at("2026-09-16T11:05:00");
+        checkout.revisarPendientes();
+        var manual = registros.findById(id).orElseThrow();
+        assertFalse(manual.getSalidaAutomatica());
+        assertTrue(CheckoutService.activo(manual));
+        assertEquals(1, contarMovimiento(id, "SALIDA_MANUAL_VENCIDA"));
+        assertEquals(0, contarMovimiento(id, "SALIDA_AUTOMATICA_REALIZADA"));
+    }
+
+    @Test void automaticaRespetaOtrosAlojadosYElReinicioDespuesDeMedianocheBloquea() {
+        habitacion.setNumero("301");
+        habitacion.setCapacidad(2);
+        habitaciones.save(habitacion);
+        Huesped otro = new Huesped();
+        otro.setNombre("Otro");
+        otro.setApellido("QA");
+        otro.setDni("12345679");
+        Registro primera = ingreso();
+        Registro segunda = ingreso(huespedes.save(otro));
+        checkout.programar(primera.getId(), primera.getSalidaPrevista(), true, 60, true, 0L, "recepcion");
+        checkout.programar(segunda.getId(), segunda.getSalidaPrevista().plusHours(2), true, 60, true, 0L, "recepcion");
+        clock.at("2026-09-15T11:01:12");
+        checkout.revisarPendientes();
+        assertEquals("PARCIALMENTE OCUPADA", estado());
+        assertTrue(CheckoutService.activo(registros.findById(segunda.getId()).orElseThrow()));
+        clock.at("2026-09-16T00:01:00");
+        checkout.revisarPendientes();
+        assertEquals(1, contarMovimiento(segunda.getId(), "SALIDA_AUTOMATICA_BLOQUEADA"));
+        assertTrue(CheckoutService.activo(registros.findById(segunda.getId()).orElseThrow()));
+        checkout.confirmar(segunda.getId(), null, "recepcion");
+        assertEquals("PENDIENTE DE LIMPIEZA", estado());
+    }
+
+    private long contarMovimiento(long id, String tipo) {
+        return movimientos.findByRegistroIdOrderByIdAsc(id).stream().filter(m -> m.getTipo().equals(tipo)).count();
     }
     @Test void horaGlobalAfectaSoloIngresosNuevosYUsaPeru() {
         config.cambiar(LocalTime.of(10, 30));
@@ -193,7 +302,10 @@ class CheckoutFlowTest {
     }
     @Test void compartidaNoSeLiberaConOtrosHuespedesYBloqueaCamasSucias() {
         habitacion.setNumero("301"); habitacion.setCapacidad(3); habitaciones.save(habitacion);
-        Registro primero = ingreso(); Registro segundo = ingreso();
+        Huesped companero = new Huesped();
+        companero.setNombre("Luis"); companero.setApellido("Prueba"); companero.setDni("12345679");
+        Registro primero = ingreso();
+        Registro segundo = ingreso(huespedes.save(companero));
         checkout.confirmar(primero.getId(), checkout.ahora(), "recepcion");
         assertEquals("PARCIALMENTE OCUPADA", estado());
         assertThrows(ResponseStatusException.class, () -> checkout.limpiar(habitacion.getId(), "recepcion"));
@@ -244,9 +356,13 @@ class CheckoutFlowTest {
         req.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
         return client.send(req.build(), HttpResponse.BodyHandlers.ofString());
     }
+    List<String> rolesDePrueba() {
+        return List.of("RECEPCIONISTA", "ADMINISTRADOR", "LIMPIEZA");
+    }
+
     @Test void permisosHttpYCsrfProtegenConfiguracionYSalidas() throws Exception {
         Registro r = ingreso();
-        for (String role : List.of("RECEPCIONISTA", "ADMINISTRADOR", "LIMPIEZA")) {
+        for (String role : rolesDePrueba()) {
             Usuario u = new Usuario(); u.setUsername(role); u.setPassword("test-only-password"); u.setRol(role); usuarios.save(u);
             var client = HttpClient.newBuilder().cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL)).build();
             String token = json.readTree(call(client, "GET", "/api/usuarios/csrf", null, null).body()).get("token").asString();

@@ -1,6 +1,8 @@
 package com.amauta.amauta_backend.entity;
 
 import jakarta.persistence.*;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import java.time.LocalDate;
 import lombok.*;
 
 @Entity
@@ -31,4 +33,8 @@ public class Huesped {
     private String profesion;
 
     private String telefono;
+
+    @JsonIgnore
+    @Column(name = "fecha_alta", updatable = false)
+    private LocalDate fechaAlta;
 }
